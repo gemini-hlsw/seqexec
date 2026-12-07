@@ -22,6 +22,8 @@ import seqexec.server.EpicsCodex.encode
 import seqexec.server.SeqexecFailure
 import seqexec.server.altair.Altair
 import seqexec.server.altair.AltairController.AltairConfig
+import seqexec.server.altair.AltairController.LgsWithOi
+import seqexec.server.altair.AltairController.LgsWithP1
 import seqexec.server.tcs.Gaos._
 import seqexec.server.tcs.TcsController._
 import seqexec.server.tcs.TcsNorthController.TcsNorthAoConfig
@@ -43,6 +45,23 @@ trait TcsNorthControllerEpicsAo[F[_]] {
 
 object TcsNorthControllerEpicsAo {
 
+  // HARDWARE SAFETY (kept from REL-4159). In LGS+P1 / LGS+OI the AOWFS has no target of its own
+  // (tip-tilt comes from P1 / OI). Commanding aoFollow On there makes the Altair stage follow a
+  // target that does not exist; on-sky 2026-07-28 an experimental build that did so drove the stage
+  // into its limit and damaged it. So in these modes seqexec never writes aoFollow, in either
+  // direction, as tcl/tk seqexec never did. Every other mode writes it when it changes.
+  private[tcs] def isRelayMode(gaos: AltairConfig): Boolean = gaos match {
+    case LgsWithP1 | LgsWithOi => true
+    case _                     => false
+  }
+
+  private[tcs] def writesAoFollow(
+    gaos:    AltairConfig,
+    current: ProbeTrackingConfig,
+    demand:  ProbeTrackingConfig
+  ): Boolean =
+    !isRelayMode(gaos) && current.follow =!= demand.follow
+
   private final class TcsNorthControllerEpicsAoImpl[F[_]: Async](epicsSys: TcsEpics[F])(implicit
     L: Logger[F]
   ) extends TcsNorthControllerEpicsAo[F]
@@ -52,7 +71,7 @@ object TcsNorthControllerEpicsAo {
     private val trace              =
       Option(System.getProperty("seqexec.server.tcs.trace")).flatMap(_.toBooleanOption).isDefined
 
-    private def setAltairProbe(
+    private def setAltairProbe(gaos: AltairConfig)(
       subsystems: NonEmptySet[Subsystem],
       c:          ProbeTrackingConfig,
       d:          ProbeTrackingConfig
@@ -67,7 +86,7 @@ object TcsNorthControllerEpicsAo {
                 )
                 .withDebug(s"NodChop(${c.getNodChop} =!= ${d.getNodChop})")
             ),
-          (c.follow =!= d.follow).option(
+          writesAoFollow(gaos, c, d).option(
             epicsSys.aoProbeFollowCmd
               .setFollowState(encode(d.follow))
               .withDebug(s"AoFollow(${c.follow} =!= ${d.follow})")
@@ -99,7 +118,7 @@ object TcsNorthControllerEpicsAo {
                                                                 current.base.pwfs1.tracking,
                                                                 demand.gds.pwfs1.tracking
           ),
-          setAltairProbe(subsystems, current.aowfs, demand.gds.aoguide.tracking),
+          setAltairProbe(demand.gaos)(subsystems, current.aowfs, demand.gds.aoguide.tracking),
           commonController.setOiwfsProbe(EpicsTcsAoConfig.base)(subsystems,
                                                                 current.base.oiwfs.tracking,
                                                                 demand.gds.oiwfs.tracking,
