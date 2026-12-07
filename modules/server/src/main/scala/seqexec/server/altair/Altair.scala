@@ -18,7 +18,6 @@ import seqexec.server.gems.GemsController.GemsConfig
 import seqexec.server.tcs.Gaos
 import seqexec.server.tcs.Gaos.{ PauseConditionSet, ResumeConditionSet }
 import seqexec.server.tcs.TcsController.FocalPlaneOffset
-import seqexec.server.tcs.TcsController.ProbeTrackingConfig
 import squants.Time
 
 trait Altair[F[_]] extends Gaos[F] {
@@ -39,18 +38,8 @@ trait Altair[F[_]] extends Gaos[F] {
 
   def isFollowing: F[Boolean]
 
-  /**
-   * AOWFS probe tracking demand for an Altair mode. `sequenceTracking` is what the step's
-   * guideWithAO asks for; a mode may override it.
-   *
-   * This replaces the old `hasTarget: Boolean`, which could only pick between the sequence demand
-   * and ProbeTrackingConfig.Off, and so had no way to express "keep following, don't nod/chop" --
-   * the state the LGS relay modes need. See REL-4159.
-   */
-  def aoProbeTracking(
-    guide:            AltairConfig,
-    sequenceTracking: ProbeTrackingConfig
-  ): ProbeTrackingConfig
+  // Are we using a NGS, either for NGS mode or LGS + NGS ?
+  def hasTarget(guide: AltairConfig): Boolean
 
 }
 
@@ -89,34 +78,12 @@ object Altair {
 
     override def isFollowing: F[Boolean] = controller.isFollowing
 
-    // Ngs and plain Lgs: the AOWFS carries the NGS and tracks it normally, so the
-    // step's demand stands. In particular it stands regardless of whether
-    // STRAP/SFO happen to be closed right now -- conditioning this on the loop
-    // state wrote aoFollow=Off and froze the probe (fixed and verified on-sky
-    // 2026-07-17).
-    //
-    // LgsWithP1 / LgsWithOi are the relay modes: the tip-tilt reference lives on
-    // P1 or the OIWFS. The AOWFS nod/chop must be AllOff (the TCS rejects
-    // nod/chop on the AOWFS in P1+LGS mode), and the TCC does not put the
-    // AOWFS/FSM into follow in these modes (confirmed on-sky 2026-07-28;
-    // demanding follow On drove the probe on every offset and the TCS never
-    // reached in-position). So the demand is Off: FollowOff + AllOff, matching
-    // the state the TCC leaves it in. setAltairProbe never writes follow in
-    // these modes, so this cannot freeze a probe the TCC has following, and
-    // the AO loop is treated as guiding from the detector demand alone (see
-    // TcsNorthControllerEpicsAo.aoGuideActive).
-    //
-    // This mirrors tcl/tk seqexec, whose beamconfig drives the AOWFS nod/chop
-    // channel to all-Off when lgsp1 or lgsoi is set, and whose telconfig
-    // inherits AO follow from the TCC rather than deciding it (RealTcs.itcl).
-    override def aoProbeTracking(
-      guide:            AltairConfig,
-      sequenceTracking: ProbeTrackingConfig
-    ): ProbeTrackingConfig = guide match {
-      case Lgs(_, _, _)          => sequenceTracking
-      case Ngs(_, _)             => sequenceTracking
-      case LgsWithOi | LgsWithP1 => ProbeTrackingConfig.Off
-      case AltairOff             => ProbeTrackingConfig.Off
+    override def hasTarget(guide: AltairConfig): Boolean = guide match {
+      case Lgs(st, sf, _) => st || sf
+      case LgsWithOi      => false
+      case LgsWithP1      => false
+      case Ngs(_, _)      => true
+      case AltairOff      => false
     }
 
   }

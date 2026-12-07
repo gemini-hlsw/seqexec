@@ -22,8 +22,8 @@ import seqexec.model.enum.ApplyCommandResult
 import seqexec.server.SeqexecFailure
 import seqexec.server.altair.AltairController._
 import seqexec.server.tcs.FOCAL_PLANE_SCALE
-import seqexec.server.tcs.Gaos.PauseCondition.GaosGuideOff
-import seqexec.server.tcs.Gaos.ResumeCondition.GaosGuideOn
+import seqexec.server.tcs.Gaos.PauseCondition.{ GaosGuideOff, OiOff, P1Off }
+import seqexec.server.tcs.Gaos.ResumeCondition.{ GaosGuideOn, OiOn, P1On }
 import seqexec.server.tcs.Gaos._
 import seqexec.server.tcs.TcsController.FocalPlaneOffset
 import seqexec.server.tcs.TcsEpics
@@ -315,9 +315,9 @@ object AltairControllerEpics {
     ).whenA(currCfg.sfoLoop === LgsSfoControl.Enable)
 
     private def ttgsOn(strap: Boolean, sfo: Boolean, currCfg: EpicsAltairConfig): F[Unit] =
-      checkStrapLoopState(currCfg)
-        .fold(ApplicativeError[F, Throwable].raiseError, Sync[F].delay(_))
-        .whenA(strap) *>
+      checkStrapLoopState(currCfg).fold(ApplicativeError[F, Throwable].raiseError,
+                                        Sync[F].delay(_)
+      ) *>
         (startStrapGate(currCfg) *> startStrapLoop(currCfg)).whenA(strap) *>
         startSfoLoop(currCfg).whenA(sfo)
 
@@ -417,7 +417,7 @@ object AltairControllerEpics {
       val alreadyThere =
         (currentCfg.sfoLoop === LgsSfoControl.Enable && sfo) && (currentCfg.strapLoop && strap)
 
-      val action = if (!alreadyThere && guidedStep && (strap || sfo))
+      val action = if (!alreadyThere && guidedStep)
         L.debug(
           s"Resuming Altair LGS(strap = $strap, sfo = $sfo) guiding because guidedStep=$guidedStep"
         ) *>
@@ -474,8 +474,8 @@ object AltairControllerEpics {
             (L.debug("Flatting Altair DM") *> dmFlattenAction).whenA(unguidedStep).void
         )
 
-      retrieveConfig.flatMap { currCfg =>
-        val result = cfg match {
+      retrieveConfig.map { currCfg =>
+        cfg match {
           case Ngs(_, starPos)    =>
             pauseResumeNgsMode(starPos, currCfg, currentOffset, instrument, fieldLensIn)(
               pauseReasons,
@@ -485,45 +485,42 @@ object AltairControllerEpics {
             pauseResumeLgsMode(str, sfo, pos, currCfg, currentOffset, instrument)(pauseReasons,
                                                                                   resumeReasons
             )
-          // LGS relay modes: replicate tcl/tk seqexec (RealTcs.itcl), which ran
-          // these modes correctly.
-          // - The Altair loop is never opened for offsets or because the
-          //   tip-tilt guider (P1 / OI) goes off: aoduringmove is set
-          //   unconditionally ("the laser moves with the telescope"). It is
-          //   opened only when the step's AOWFS guide is park/freeze
-          //   (GaosGuideOff, RealTcs.itcl:1351/1355).
-          // - It is closed again on a step that guides with the AOWFS if it is
-          //   currently open.
-          // - While moving, M1 is left alone; M2 is gated by the tip-tilt
-          //   guider in TcsNorthControllerEpicsAo.calcGuideOff.
-          // - After the move, M1 and the GAOS M2 source follow the AOWFS guide
-          //   state, as tcl/tk telconfig does (m1/m2 guide on if the AOWFS is
-          //   on). The P1 / OI M2 source is restored by guideOn from the step's
-          //   own P1 / OI demand.
-          // See REL-4159.
-          case LgsWithP1 | LgsWithOi =>
-            val aoGuided = resumeReasons.contains(GaosGuideOn)
+          case LgsWithP1          =>
             AltairPauseResume(
-              guideOff(false),
-              GuideCapabilities(canGuideM2 = !unguidedStep, canGuideM1 = true),
-              pauseTargetFilter = false,
-              (aoGuided && !currCfg.aoLoop).option(
-                L.debug("Closing Altair loop for LGS relay mode") *> setCorrectionsOn.void
+              guideOff(currCfg.aoLoop && pauseReasons.fixed.contains(P1Off)),
+              GuideCapabilities(!pauseReasons.fixed.contains(P1Off),
+                                canGuideM1 = !pauseReasons.fixed.contains(P1Off)
               ),
-              GuideCapabilities(canGuideM2 = aoGuided, canGuideM1 = aoGuided),
+              pauseTargetFilter = false,
+              (resumeReasons.contains(P1On) && resumeReasons.contains(
+                GaosGuideOn
+              ) && (!currCfg.aoLoop || pauseReasons
+                .contains(P1Off))).option(setCorrectionsOn.void),
+              GuideCapabilities(resumeReasons.fixed.contains(P1On),
+                                canGuideM1 = resumeReasons.fixed.contains(P1On)
+              ),
+              none,
+              forceFreeze = false
+            )
+          case LgsWithOi          =>
+            AltairPauseResume(
+              guideOff(currCfg.aoLoop && pauseReasons.fixed.contains(OiOff)),
+              GuideCapabilities(!pauseReasons.fixed.contains(OiOff),
+                                canGuideM1 = !pauseReasons.fixed.contains(OiOff)
+              ),
+              pauseTargetFilter = false,
+              (resumeReasons.contains(OiOn) && resumeReasons.contains(
+                GaosGuideOn
+              ) && (!currCfg.aoLoop || pauseReasons
+                .contains(OiOff))).option(setCorrectionsOn.void),
+              GuideCapabilities(resumeReasons.fixed.contains(OiOn),
+                                canGuideM1 = resumeReasons.fixed.contains(OiOn)
+              ),
               none,
               forceFreeze = false
             )
           case AltairOff          => turnOff(currCfg)
         }
-        L.debug(
-          s"REL-4159 pauseResume: cfg=$cfg, currCfg=$currCfg, " +
-            s"pauseReasons=$pauseReasons, resumeReasons=$resumeReasons, " +
-            s"forceFreeze=${result.forceFreeze}, " +
-            s"pauseTargetFilter=${result.pauseTargetFilter}, " +
-            s"guideWhilePaused=${result.guideWhilePaused}, " +
-            s"restoreOnResume=${result.restoreOnResume}"
-        ).as(result)
       }
     }
 
